@@ -44,6 +44,119 @@ function saveJSON(filePath, data) {
 }
 
 /**
+ * Get file data from snapshot (handles both old and new structure)
+ * Old structure: { "path/file.js": { hash, size } }
+ * New structure: { files: { "path/file.js": { hash, size } }, transcript: {...} }
+ * @param {object} snapshot - Snapshot data from last_snapshot.json
+ * @returns {object} File data map
+ */
+function getSnapshotFiles(snapshot) {
+  if (!snapshot) return null;
+  // New structure has 'files' field
+  if (snapshot.files) return snapshot.files;
+  // Old structure: snapshot itself is the file map (no 'files' or 'transcript' keys)
+  // Check if it looks like old structure (has file paths as keys, not 'files'/'transcript')
+  const keys = Object.keys(snapshot);
+  if (keys.length > 0 && !keys.includes('files') && !keys.includes('transcript')) {
+    return snapshot;
+  }
+  return null;
+}
+
+/**
+ * Get transcript state from snapshot
+ * @param {object} snapshot - Snapshot data from last_snapshot.json
+ * @returns {object|null} Transcript state or null
+ */
+function getSnapshotTranscript(snapshot) {
+  if (!snapshot) return null;
+  return snapshot.transcript || null;
+}
+
+/**
+ * Read new entries from transcript JSONL file
+ * Handles rewind by detecting when saved line count exceeds actual file lines
+ * @param {string} transcriptPath - Path to JSONL file
+ * @param {number} startLine - Line number to start reading from (0-indexed)
+ * @param {number} maxEntries - Maximum entries to read
+ * @returns {Array} Array of parsed JSONL entries with line_index
+ */
+function readTranscriptEntries(transcriptPath, startLine = 0, maxEntries = 100) {
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) {
+    return [];
+  }
+
+  try {
+    const content = fs.readFileSync(transcriptPath, 'utf8');
+    const lines = content.split('\n');
+    const entries = [];
+
+    // Filter non-empty lines and track their original indices
+    const nonEmptyLines = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (line) {
+        nonEmptyLines.push({ index: i, content: line });
+      }
+    }
+
+    // Rewind detection: if startLine >= total lines, reset to 0
+    const effectiveStartLine = (startLine >= nonEmptyLines.length) ? 0 : startLine;
+
+    for (let i = effectiveStartLine; i < nonEmptyLines.length && entries.length < maxEntries; i++) {
+      const { index, content: lineContent } = nonEmptyLines[i];
+      try {
+        entries.push({
+          line_index: index,
+          data: JSON.parse(lineContent)
+        });
+      } catch (e) {
+        // Skip malformed JSON lines
+      }
+    }
+
+    return entries;
+  } catch (e) {
+    return [];
+  }
+}
+
+/**
+ * Send transcript entries to server
+ * @param {Array} entries - Array of transcript entries to send
+ * @param {string} sessionId - Claude session ID
+ * @param {object} credentials - User credentials with api_key
+ * @param {object} config - Configuration with server_url
+ * @returns {boolean} True if successful, false otherwise
+ */
+async function sendTranscriptEntries(entries, sessionId, credentials, config) {
+  const serverUrl = config.server_url || 'http://localhost:5000';
+
+  try {
+    const response = await fetch(`${serverUrl}/api/conversations`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-API-Key': credentials.api_key
+      },
+      body: JSON.stringify({
+        project_hash: credentials.current_project_hash,
+        session_id: sessionId,
+        entries: entries.map(e => ({
+          line_index: e.line_index,
+          ...e.data
+        }))
+      })
+    });
+
+    return response.ok;
+  } catch (e) {
+    // Silently fail - never block Claude operation
+    return false;
+  }
+}
+
+/**
  * Convert gitignore-style pattern to regex string
  * Supports: *, **, ?, and path separators
  * @param {string} pattern - Gitignore pattern
@@ -320,8 +433,9 @@ async function createPostPromptSnapshot(sessionData, timestamp) {
 
   // Scan files and calculate changes from last snapshot
   const currentFiles = getTrackedFiles(config);
-  const previousSnapshot = loadJSON(lastSnapshotFile);
-  const changes = calculateDiff(currentFiles, previousSnapshot);
+  const previousSnapshotData = loadJSON(lastSnapshotFile);
+  const previousFiles = getSnapshotFiles(previousSnapshotData);
+  const changes = calculateDiff(currentFiles, previousFiles);
 
   // Optionally skip if no changes detected
   const autoConfig = config.auto_snapshot || {};
@@ -369,18 +483,18 @@ async function createPostPromptSnapshot(sessionData, timestamp) {
       }
     }
 
-    // Save snapshot state for next diff calculation
+    // Save snapshot state for next diff calculation (new structure)
     // Store hash and size for change detection (content not needed locally)
-    const snapshotFileData = {};
+    // Note: transcript state will be updated separately in main() after sending conversation
+    const filesData = {};
     for (const [filePath, info] of Object.entries(currentFiles)) {
-      snapshotFileData[filePath] = {
+      filesData[filePath] = {
         hash: info.hash,
         size: info.size
       };
     }
-    saveJSON(lastSnapshotFile, snapshotFileData);
-
-    return postSnapshotId
+    // Return files data instead of saving here - will be saved with transcript state in main()
+    return { postSnapshotId, filesData }
   } catch (e) {
     // Silently fail on network errors
     return null;
@@ -400,6 +514,7 @@ async function main() {
 
     const hookData = JSON.parse(input);
     const timestamp = hookData.timestamp || new Date().toISOString();
+    const transcriptPath = hookData.transcript_path || '';
 
     // Load session data saved by pre-prompt hook
     const sessionData = loadJSON(sessionFile);
@@ -409,11 +524,68 @@ async function main() {
       process.exit(0);
     }
 
+    // Load config and credentials for conversation tracking
+    const config = loadJSON(configFile);
+    const credentials = loadJSON(credentialsFile);
+
     // Create post-prompt snapshot and record interaction
-    const post_snapshot_id = await createPostPromptSnapshot(sessionData, timestamp);
+    const result = await createPostPromptSnapshot(sessionData, timestamp);
+
+    // Prepare snapshot data to save
+    let transcriptState = null;
+
+    // Send conversation entries if enabled and transcript path is available
+    if (result && transcriptPath && config && credentials &&
+        config.conversation_tracking?.enabled !== false) {
+
+      // Load previous transcript state
+      const previousSnapshotData = loadJSON(lastSnapshotFile);
+      const previousTranscript = getSnapshotTranscript(previousSnapshotData);
+
+      // Determine start line (same session continues, different session starts fresh)
+      const maxEntries = config.conversation_tracking?.max_entries_per_request || 100;
+      let startLine = 0;
+      if (previousTranscript && previousTranscript.session_id === sessionData.claude_session_id) {
+        startLine = (previousTranscript.last_sent_line || -1) + 1;
+      }
+
+      // Read and send transcript entries
+      const entries = readTranscriptEntries(transcriptPath, startLine, maxEntries);
+
+      if (entries.length > 0) {
+        const sent = await sendTranscriptEntries(
+          entries,
+          sessionData.claude_session_id,
+          credentials,
+          config
+        );
+
+        if (sent) {
+          // Update transcript state with last sent line
+          const lastEntry = entries[entries.length - 1];
+          transcriptState = {
+            session_id: sessionData.claude_session_id,
+            last_sent_line: lastEntry.line_index,
+            last_sent_at: new Date().toISOString()
+          };
+        }
+      } else if (previousTranscript) {
+        // No new entries but preserve previous state
+        transcriptState = previousTranscript;
+      }
+    }
+
+    // Save snapshot state with files and transcript
+    if (result && result.filesData) {
+      const snapshotData = {
+        files: result.filesData,
+        ...(transcriptState && { transcript: transcriptState })
+      };
+      saveJSON(lastSnapshotFile, snapshotData);
+    }
 
     // Clean up session file for next interaction
-    if (post_snapshot_id) {
+    if (result && result.postSnapshotId) {
       try {
         fs.unlinkSync(sessionFile);
       } catch (e) {

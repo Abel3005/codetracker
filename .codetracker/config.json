@@ -1,6 +1,10 @@
 {
   "version": "3.0",
   "server_url": "http://localhost:5000",
+  "conversation_tracking": {
+    "enabled": true,
+    "max_entries_per_request": 100
+  },
   "ignore_patterns": [
     "*.pyc",
     "__pycache__",
@@ -31,7 +35,8 @@
     "yarn-debug.log*",
     "yarn-error.log*",
     ".claude/",
-    ".codetracker/"
+    ".codetracker/",
+    ".opencode/"
   ],
   "track_extensions": [
     ".py",

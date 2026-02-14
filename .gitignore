@@ -15,6 +15,18 @@ yarn.lock
 .codetracker/credentials.json
 .codetracker/cache/
 
+# Environment files (contain secrets)
+.env
+server/.env
+
+# Server binary
+server/codetracker-server
+server/codetracker-server-*
+server/codetracker-server.exe
+
+# Go CLI binary
+codetracker
+
 # OS-specific
 .DS_Store
 Thumbs.db

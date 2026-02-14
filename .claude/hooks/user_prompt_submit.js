@@ -43,6 +43,36 @@ function saveJSON(filePath, data) {
 }
 
 /**
+ * Get file data from snapshot (handles both old and new structure)
+ * Old structure: { "path/file.js": { hash, size } }
+ * New structure: { files: { "path/file.js": { hash, size } }, transcript: {...} }
+ * @param {object} snapshot - Snapshot data from last_snapshot.json
+ * @returns {object} File data map
+ */
+function getSnapshotFiles(snapshot) {
+  if (!snapshot) return null;
+  // New structure has 'files' field
+  if (snapshot.files) return snapshot.files;
+  // Old structure: snapshot itself is the file map (no 'files' or 'transcript' keys)
+  // Check if it looks like old structure (has file paths as keys, not 'files'/'transcript')
+  const keys = Object.keys(snapshot);
+  if (keys.length > 0 && !keys.includes('files') && !keys.includes('transcript')) {
+    return snapshot;
+  }
+  return null;
+}
+
+/**
+ * Get transcript state from snapshot
+ * @param {object} snapshot - Snapshot data from last_snapshot.json
+ * @returns {object|null} Transcript state or null
+ */
+function getSnapshotTranscript(snapshot) {
+  if (!snapshot) return null;
+  return snapshot.transcript || null;
+}
+
+/**
  * Convert gitignore-style pattern to regex string
  * Supports: *, **, ?, and path separators
  * @param {string} pattern - Gitignore pattern
@@ -334,8 +364,10 @@ async function createPrePromptSnapshot(prompt, sessionId, timestamp) {
 
   // Scan files and calculate changes
   const currentFiles = getTrackedFiles(config);
-  const previousSnapshot = loadJSON(lastSnapshotFile);
-  const changes = calculateDiff(currentFiles, previousSnapshot);
+  const previousSnapshotData = loadJSON(lastSnapshotFile);
+  const previousFiles = getSnapshotFiles(previousSnapshotData);
+  const previousTranscript = getSnapshotTranscript(previousSnapshotData);
+  const changes = calculateDiff(currentFiles, previousFiles);
   // Note: UserPromptSubmit should NOT skip based on only_on_changes
   // We always want to record the pre-prompt state, even if no user changes yet
   // The only_on_changes check should only apply in the Stop hook
@@ -366,15 +398,20 @@ async function createPrePromptSnapshot(prompt, sessionId, timestamp) {
     const data = await response.json();
     const snapshotId = data.snapshot_id;
 
-    // Save snapshot state for next diff calculation
-    // Store hash and content for change detection
-    const snapshotData = {};
+    // Save snapshot state for next diff calculation (new structure)
+    // Store hash and size for change detection, preserve transcript state
+    const filesData = {};
     for (const [filePath, info] of Object.entries(currentFiles)) {
-      snapshotData[filePath] = {
+      filesData[filePath] = {
         hash: info.hash,
         size: info.size
       };
     }
+    const snapshotData = {
+      files: filesData,
+      // Preserve existing transcript state if any
+      ...(previousTranscript && { transcript: previousTranscript })
+    };
     saveJSON(lastSnapshotFile, snapshotData);
 
     return snapshotId;
